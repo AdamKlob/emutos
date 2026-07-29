@@ -1,0 +1,415 @@
+User: This code is an operating system for Atari ST family of computers, they use Motorola 68000 family of CPUs. This is a operating system that lives in ROM. Analyze the codebase to find any possible performance optimizations.
+
+GitHub Copilot: Read memory [](file:///home/aklobuk/.vscode-server/data/User/workspaceStorage/8607888d637f0d8f4d98a7b666a730b2/GitHub.copilot-chat/memory-tool/memories/repo/emutos-size-analysis.md)
+
+Read [](file:///home/aklobuk/emutos/util)
+
+Read [](file:///home/aklobuk/emutos/vdi)
+
+Read [](file:///home/aklobuk/emutos/util/memmove.S#1-1), lines 1 to 120
+
+Read [](file:///home/aklobuk/emutos/util/memset.S#1-1), lines 1 to 120
+
+The low-level primitives (memcpy/memset) are already movem-optimized. Let me survey known slow spots and hot paths. 
+
+Searched for regex `slow|optimi[sz]|inefficient|speed.?up|could be faster|performance|FIXME|for speed` (`**/{vdi,bios,bdos,aes,desk,util}/**`), 114 results
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_raster.c#720-720), lines 720 to 900
+
+Read [](file:///home/aklobuk/emutos/bdos/fsfat.c#300-300), lines 300 to 368
+
+Read [](file:///home/aklobuk/emutos/bdos/fsfat.c#1-1), lines 1 to 299
+
+Searched for regex `contig|xrw|usrio|nextcl` (`**/bdos/fsio.c`), 25 results
+
+Read [](file:///home/aklobuk/emutos/bios/conout.c#540-540), lines 540 to 700
+
+Read [](file:///home/aklobuk/emutos/util/intmath.c)
+
+Read [](file:///home/aklobuk/emutos/bios/conout.c#700-700), lines 700 to 753
+
+Read [](file:///home/aklobuk/emutos/bios/conout.c#1-1), lines 1 to 120
+
+Read [](file:///home/aklobuk/emutos/bios/conout.c#120-120), lines 120 to 540
+
+Searched for regex `^(static )?(void|WORD|UWORD|BOOL|LONG|int)[^;]*\(` (`**/vdi/vdi_line.c`), 40 results
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_textblit.c#1-1), lines 1 to 120
+
+Searched for regex `mul_div|static __inline|asm` (`**/include/intmath.h`), 11 results
+
+Read [](file:///home/aklobuk/emutos/util/string.c#1-1), lines 1 to 140
+
+Read [](file:///home/aklobuk/emutos/bdos/fsbuf.c#1-1), lines 1 to 120
+
+Read [](file:///home/aklobuk/emutos/bdos/fsio.c#280-280), lines 280 to 460
+
+Searched for regex `blitter_is_enabled|CONF_WITH_BLITTER|hwblit` (`**/vdi/**`), 28 results
+
+Searched for regex `blit|BLITTER` (`**/vdi/vdi_textblit.c`), 28 results
+
+Searched for regex `CONF_WITH_VDI_TEXT_SPEEDUP|quick|speedup` (`**/vdi/vdi_text.c`), 3 results
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_textblit.c#744-744), lines 744 to 920
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_text.c#200-200), lines 200 to 320
+
+Searched for regex `^(static )?(void|WORD|UWORD|BOOL|LONG|int|static)[^;]*\(` (`**/vdi/vdi_fill.c`), 20 results
+
+Read [](file:///home/aklobuk/emutos/bios/ide.c#225-225), lines 225 to 270
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_fill.c#434-434), lines 434 to 620
+
+Searched for regex `gsx_blt|vro_cpyfm|bb_screen|gsx_trans|for \(` (`**/aes/gemgraf.c`), 11 results
+
+Read [](file:///home/aklobuk/emutos/bdos/osmem.c#60-60), lines 60 to 160
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_line.c#1801-1801), lines 1801 to 2080
+
+Searched for regex `OPTIMIZE_SMALL|OPTFLAGS|-O[s2]` (`**/{Makefile,include/**}`), 38 results
+
+Searched for regex `Isqrt`, 7 results
+
+Updated memory file [](file:///home/aklobuk/.vscode-server/data/User/workspaceStorage/8607888d637f0d8f4d98a7b666a730b2/GitHub.copilot-chat/memory-tool/memories/repo/emutos-size-analysis.md)
+
+Analysis complete. EmuTOS is already carefully tuned in its lowest-level primitives, so the remaining wins are mostly in *which* engine gets used for an operation, not in the inner loops themselves.
+
+## Already well-optimized (don't touch)
+
+- memmove.S / memset.S — Minix-derived, 11-register `movem.l` bursts moving 256 bytes/iteration. Near-optimal for 68000.
+- intmath.h — `mul_div`, `muls`, `divu` are inline asm using hardware `mulu`/`divu`.
+- fsio.c — `xrw_recs()` already coalesces contiguous clusters into a single `Rwabs`, and fsio.c chains forward instead of re-walking the FAT.
+- VDI text special-casing — `CONF_WITH_VDI_TEXT_SPEEDUP` (vdi_text.c) routes plain 8-pixel monospaced text to vdi_textblit.c; the general path is hand-written asm in vdi_tblit.S.
+
+## Ranked optimization opportunities
+
+**1. Use the hardware blitter for VDI text and general lines.** The blitter is currently used only for rectangle fills and vertical lines (vdi_line.c) and raster copies (vdi_raster.c). Text blitting (vdi_textblit.c) and diagonal lines never touch it. Atari TOS ≥ 1.2 drives text through the blitter (which also has a dedicated line-draw HOP mode); on STE/Mega ST/TT this is the single biggest untapped win for GEM redraw speed.
+
+**2. Hot ROM builds are compiled `-Os`.** In Makefile, the real-hardware targets (`192`, `256`, `cart`) override `OPTFLAGS` to `SMALL_OPTFLAGS = -Os` globally — including the innermost VDI pixel loops. There's already an `OPTIMIZE_SMALL` attribute (portab.h) for the reverse case; adding a per-file/per-function `-O2` override for vdi_line.c, vdi_fill.c, vdi_textblit.c, conout.c would speed drawing at modest size cost (the ELF+LTO build has ~12 KB headroom on the 256k target, per my earlier measurements on this repo).
+
+**3. `draw_line()` is per-pixel, per-plane read-modify-write C** (vdi_line.c). Every pixel executes a line-style rotate, a bit RMW, and Bresenham bookkeeping — repeated for each plane, even planes that only clear bits. Cheap improvements: skip the `LN_MASK` rotate when the style is solid (`0xffff`, by far the common case), and batch horizontal runs of shallow lines into word-wide writes. Or route solid lines to the blitter (see #1).
+
+**4. Polygon fill does full setup per 1-pixel span.** vdi_fill.c calls `draw_rect_common()` once per scan-line segment, redoing attribute/pattern/plane setup (and blitter register programming, when enabled) for every 1-high span. Hoisting the invariant setup out of the y-loop — or giving `draw_rect_common` a "prepared state" fast path — would noticeably speed `v_fillarea`/GDPs. Note the intersection scan is O(vectors × scanlines); fine for typical inputs.
+
+**5. BDOS sector cache is 2 buffers** (`NUMBUFS 2` in fsbuf.c, matching original TOS). Directory-heavy operations (deep path lookup, desktop window of a large folder) thrash between FAT and directory sectors on every access. Making the count configurable (e.g. 8) would cost ~540 bytes RAM/buffer and substantially cut `Rwabs` traffic on hard disks. `getbcb`'s linear MRU search stays trivially cheap at these sizes.
+
+**6. FAT12 free-space counting** (fsfat.c–fsfat.c) calls `getrealcl()` per cluster — each recomputing record/offset and re-searching the buffer chain. The comment admits it's "the old, slow way". A record-at-a-time scan like `countfree16()` (with the sector-spanning entry handled specially) would make `Dfree` on floppies several times faster — this is a visible desktop delay.
+
+**7. `Isqrt()`** (intmath.c) uses Newton–Raphson with 32÷32-bit divides, which are libgcc software calls on 68000. A shift-and-subtract binary square root uses no division at all. Only affects wide-line endcaps (vdi_line.c) and GDP arcs, but it's a small, self-contained fix.
+
+**8. Seed fill scans pixel-by-pixel.** vdi_fill.c's `end_pts`/`search_to_right` fetch one pixel per call; in mono/planar modes a word fetch could test 16 pixels per memory access. Low priority (rare API), listed for completeness.
+
+Items 1–4 dominate perceived GEM speed on real hardware; items 5–6 dominate disk-bound desktop operations. If you'd like, I can implement any of these — the FAT12 `Dfree` scan (#6) and the solid-line fast path (#3) are the most contained; blitter text (#1) is the biggest but most involved.
+
+User: Make the optimizations and test them using Hatari emulator.
+
+GitHub Copilot: Created 8 todos
+
+Ran terminal command:  cd /home/aklobuk/emutos && git status --short && git stash list | head -3 && which m68k-atari-mint-gcc hatari python3 mkfs.fat mcopy 2>&1 | cat
+
+Ran terminal command:  make clean >/dev/null 2>&1; make 256 -j$(nproc) 2>&1 | tail -5 && cp etos256us.img /tmp/etos256-baseline.img && ls -l etos256us.img
+
+Baseline saved (4,488 bytes free). Now let me review `abline`'s routing to place the solid-line fast path correctly: 
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_line.c#2266-2266), lines 2266 to 2391
+
+Searched for regex `WM_REPLACE|WM_TRANS|WM_XOR|WM_ERASE|MAX_MODE` (`**/vdi/vdi_defs.h`), 4 results
+
+Read [](file:///home/aklobuk/emutos/vdi/vdi_line.c#1770-1770), lines 1770 to 1801
+
+Now implementing all three optimizations: 
+
+Replacing 86 lines with 290 lines in [](file:///home/aklobuk/emutos/util/intmath.c), [](file:///home/aklobuk/emutos/bdos/fsfat.c), [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+```
+
+```
+
+```
+
+```
+
+
+Starting: *Build ROMs, check sizes fit* (5/8)
+
+Ran terminal command:  make 256 -j$(nproc) 2>&1 | grep -Ei 'error|warning|free' | head -20
+
+Ran terminal command:  make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -Ei 'error|warning|free|too large' | head
+
+The grep matched `-Werror` in every compile line and truncated the build. Rerunning properly: 
+
+Ran terminal command:  make 192 -j$(nproc) > /tmp/build192.log 2>&1; tail -3 /tmp/build192.log; grep -ci 'warning' /tmp/build192.log
+
+192k fits (2,016 bytes free), no warnings. Now host-testing `Isqrt` correctness against the old implementation and floating point: 
+
+Created [](file:///tmp/isqrt_test.c)
+
+Ran terminal command:  gcc -O2 -o /tmp/isqrt_test /tmp/isqrt_test.c -lm && /tmp/isqrt_test
+
+Replacing 4 lines with 5 lines in [](file:///tmp/isqrt_test.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  sed -i 's/%lu/%u/g' /tmp/isqrt_test.c && gcc -O2 -o /tmp/isqrt_test /tmp/isqrt_test.c -lm && /tmp/isqrt_test
+
+That's a test-harness bug (`Isqrt(0)` is 0, not 1). Comparing against the FP reference instead: 
+
+Replacing 6 lines with 9 lines in [](file:///tmp/isqrt_test.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  gcc -O2 -o /tmp/isqrt_test /tmp/isqrt_test.c -lm && /tmp/isqrt_test
+
+Ran terminal command:  sed -i 's/i <= 65536; i++) {/i <= 65535; i++) {/' /tmp/isqrt_test.c && gcc -O2 -o /tmp/isqrt_test /tmp/isqrt_test.c -lm && /tmp/isqrt_test
+
+Created [](file:///tmp/fat12_test.c)
+
+Ran terminal command:  gcc -O2 -o /tmp/fat12_test /tmp/fat12_test.c && /tmp/fat12_test
+
+Both logic tests pass. Now building the Hatari benchmark/correctness GEM program: 
+
+Created [](file:///tmp/atari-bench/bench.c)
+
+Ran terminal command:  cd /tmp/atari-bench && m68k-atari-mint-gcc -O2 -m68000 -Wall -o BENCH.PRG bench.c && ls -l BENCH.PRG
+
+Created [](file:///tmp/atari-bench/run.sh)
+
+Ran terminal command:  chmod +x /tmp/atari-bench/run.sh && /tmp/atari-bench/run.sh /tmp/etos256-baseline.img baseline-rgb rgb
+
+No result file — debugging with GEMDOS call tracing: 
+
+Ran terminal command:  cd /tmp/atari-bench && SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy hatari --tos /tmp/etos256-baseline.img --machine st --monitor rgb --harddrive hd --disk-a flop.st --fast-boot on --fast-forward on --fast-floppy on --sound off --run-vbls 6000 --confirm-quit false --trace gemdos 2>&1 | grep -Ei 'pexec|fcreate|fopen|EMUDESK|BENCH|error' | head -30
+
+Ran terminal command:  hatari --help 2>&1 | grep -iE 'floppy|fdc|fast'
+
+Ran terminal command:  sed -i 's/--fast-floppy on/--fastfdc on/' /tmp/atari-bench/run.sh && /tmp/atari-bench/run.sh /tmp/etos256-baseline.img baseline-rgb rgb
+
+Ran terminal command:  cd /tmp/atari-bench && SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy hatari --tos /tmp/etos256-baseline.img --machine st --monitor rgb --harddrive hd --disk-a flop.st --fast-boot on --fast-forward on --fastfdc on --sound off --run-vbls 6000 --confirm-quit false --trace gemdos 2>&1 | grep -iE 'pexec|fcreate|fsfirst|fopen|emudesk|bench' | head -30
+
+The floppy in A: becomes the boot drive, so EmuTOS reads `A:\EMUDESK.INF`. Let me check Hatari's drive options: 
+
+Ran terminal command:  hatari --help 2>&1 | grep -iE 'gemdos|drive|boot'
+
+No boot-drive override, so I'll inject the INF and PRG directly into the floppy image with a small FAT12 writer: 
+
+Created [](file:///tmp/atari-bench/inject_fat12.py)
+
+Created [](file:///tmp/atari-bench/run2.sh)
+
+Ran terminal command:  chmod +x /tmp/atari-bench/run2.sh && /tmp/atari-bench/run2.sh /tmp/etos256-baseline.img baseline-rgb rgb
+
+Baseline captured. Building the optimized 256k ROM and running the same tests: 
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 256 -j$(nproc) >/dev/null 2>&1 && cp etos256us.img /tmp/etos256-opt.img && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img opt-rgb rgb
+
+Color-mode results are excellent — identical checksums, big speedups. Now verifying mono (1-plane) mode: 
+
+Ran terminal command:  /tmp/atari-bench/run2.sh /tmp/etos256-baseline.img baseline-mono mono && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img opt-mono mono
+
+Both modes verified. Final check — the 192k ROM build boots and passes too: 
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) >/dev/null 2>&1 && cp etos192us.img /tmp/etos192-opt.img && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img opt192-rgb rgb
+
+Ran terminal command:  cd /home/aklobuk/emutos && git stash && make clean >/dev/null 2>&1 && make 192 -j$(nproc) >/dev/null 2>&1 && cp etos192us.img /tmp/etos192-baseline.img && git stash pop && /tmp/atari-bench/run2.sh /tmp/etos192-baseline.img base192-rgb rgb
+
+Searched for regex `NOINLINE|noinline|OPTIMIZE_SMALL` (`**/include/portab.h`), 2 results
+
+Read [](file:///home/aklobuk/emutos/include/portab.h#230-230), lines 230 to 260
+
+Replacing 4 lines with 7 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -i 'free' | tail -1 && cp etos192us.img /tmp/etos192-opt.img && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img opt192b-rgb rgb
+
+`noinline` didn't change it (1498) — so it's not inlining. Let me verify at the machine-code level whether the styled loops actually changed, by diffing disassembly: 
+
+Ran terminal command:  cd /home/aklobuk/emutos && git stash && m68k-atari-mint-gcc -m68000 -mshort -Os -fomit-frame-pointer -fno-common -Iinclude -DWITH_AES=1 -DWITH_CLI=0 -DTARGET_192 -c vdi/vdi_line.c -o /tmp/vdi_line_base.o && git stash pop && m68k-atari-mint-gcc -m68000 -mshort -Os -fomit-frame-pointer -fno-common -Iinclude -DWITH_AES=1 -DWITH_CLI=0 -DTARGET_192 -c vdi/vdi_line.c -o /tmp/vdi_line_opt.o && m68k-atari-mint-objdump -d /tmp/vdi_line_base.o > /tmp/base.dis && m68k-atari-mint-objdump -d /tmp/vdi_line_opt.o > /tmp/opt.dis && echo OK
+
+Ran terminal command:  cd /tmp && for f in base opt; do awk '/<_draw_line>:/,/^$/' $f.dis | sed 's/^[^:]*:\t//' | awk '{$1="";print}' | sed -E 's/ [0-9a-f]+ <[^>]*>//' > $f.dl.txt; done; wc -l base.dl.txt opt.dl.txt && diff <(head -50 base.dl.txt) <(head -50 opt.dl.txt) | head -30
+
+Ran terminal command:  cd /tmp && grep -c ':' base.dis && grep -E '^[0-9a-f]+ <' base.dis | head -5; grep -iE 'draw_line|draw_solid' base.dis opt.dis | head
+
+`draw_line` gets inlined into `abline` (single caller). Comparing `abline` bodies: 
+
+Ran terminal command:  cd /tmp && for f in base opt; do awk '/<_abline>:/{p=1} p&&/^[0-9a-f]+ <_[a-z_]+>:/&&!/abline/{p=0} p' $f.dis | sed -E 's/^\s*[0-9a-f]+:\s*//' | awk '{n=""; for(i=1;i<=NF;i++){if($i ~ /^[0-9a-f]{4}$/ && n=="") continue; n=n" "$i} print n}' > $f.abline.txt; done; wc -l base.abline.txt opt.abline.txt
+
+Ran terminal command:  cd /tmp && diff base.abline.txt opt.abline.txt | head -60
+
+Ran terminal command:  cd /home/aklobuk/emutos && m68k-atari-mint-gcc -m68000 -mshort -Os -fomit-frame-pointer -fno-common -Iinclude -DWITH_AES=1 -DWITH_CLI=1 -DTARGET_256 -c vdi/vdi_line.c -o /tmp/vdi_line_opt256.o && cmp /tmp/vdi_line_opt.o /tmp/vdi_line_opt256.o && echo IDENTICAL || echo DIFFER
+
+Ran terminal command:  cd /tmp && m68k-atari-mint-objdump -d vdi_line_opt256.o > opt256.dis && for f in opt opt256; do awk '/<_abline>:/{p=1} p&&/^[0-9a-f]+ <_[a-z_]+>:/&&!/abline/{p=0} p' $f.dis | sed -E 's/^\s*[0-9a-f]+:\s*([0-9a-f]{4} )*//' | sed -E 's/[0-9a-f]+ <[^>]*>//' > $f.abline2.txt; done; diff -q opt.abline2.txt opt256.abline2.txt && echo SAME-CODE || (wc -l opt.abline2.txt opt256.abline2.txt; diff opt.abline2.txt opt256.abline2.txt | head -20)
+
+Replacing 27 lines with 27 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos192us.img /tmp/etos192-opt.img && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img opt192c-rgb rgb
+
+Still 7% on dashed. Let me compare the actual inner-loop instructions — baseline (inlined into `abline`) vs now (standalone `draw_line`): 
+
+Ran terminal command:  cd /home/aklobuk/emutos && m68k-atari-mint-gcc -m68000 -mshort -Os -fomit-frame-pointer -fno-common -Iinclude -DWITH_AES=1 -DWITH_CLI=0 -DTARGET_192 -c vdi/vdi_line.c -o /tmp/vdi_line_opt2.o && cd /tmp && m68k-atari-mint-objdump -d vdi_line_opt2.o > opt2.dis && awk '/<_draw_line>:/{p=1} p&&/^[0-9a-f]+ <_[a-z_]+>:/&&!/draw_line|\.L/{p=0} p' opt2.dis | grep -A14 'rol.*#1' | head -45
+
+Ran terminal command:  cd /tmp && awk '/<_abline>:/{p=1} p' base.dis | grep -B2 -A14 'rolw #1' | head -50
+
+Inner loop bodies are identical. Checking the loop tails (counter handling) where a spill could hide: 
+
+Ran terminal command:  cd /tmp && echo '=== BASELINE (inlined) ==='; awk '/<_abline>:/{p=1} p' base.dis | grep -A24 '^    1350' | head -26; echo '=== NEW (standalone) ==='; awk '/<_draw_line>:/{p=1} p' opt2.dis | grep -A24 '^     336' | head -26
+
+Ran terminal command:  cd /tmp && echo '=== BASELINE all not/and loops in abline ==='; awk '/<_abline>:/{p=1} p' base.dis | grep -B6 -A10 'notw' | grep -vE '^--$' | head -60
+
+Ran terminal command:  cd /tmp && echo '=== BASE unconditional clear loop (L252) ==='; awk '/<_abline>:/{p=1} p' base.dis | grep -A16 '^000014a0' | head -18; echo '=== NEW draw_line: unconditional clear loop ==='; awk '/<_draw_line>:/{p=1} p&&/^[0-9a-f]+ <_[a-z_]+>:/&&!/draw_line/{p=0} p' opt2.dis | grep -B2 -A14 'rolw #1,%d[0-9]$' | awk '/rolw/{c++} c>=1' | head -40
+
+Ran terminal command:  cd /tmp && awk '/<_draw_line>:/{p=1} p&&/rts/{print;exit} p' opt2.dis | grep -B3 -A13 '3f00\|notw' | grep -A13 'rolw #1,%d[0-9]*$' | head -20; echo ---; awk '/<_draw_line>:/{f=1} f' opt2.dis | sed -n '/rolw/{=;p}' | head; echo '--- count of loops with unconditional and:'; awk '/<_draw_line>:/{f=1} f&&/rts/{exit} f' opt2.dis | grep -c 'andw.*@$'
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 256 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos256us.img /tmp/etos256-opt.img && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img opt-final-rgb rgb && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img opt-final-mono mono && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img opt192-final-mono mono
+
+Ran terminal command:  /tmp/atari-bench/run2.sh /tmp/etos256-opt.img opt-final-mono2 mono && /tmp/atari-bench/run2.sh /tmp/etos256-baseline.img baseline-mono2 mono
+
+Consistent +7% on dashed in mono too — that points at a real codegen difference in the dy-major (steep) styled loop, which I haven't compared yet. Checking: 
+
+Ran terminal command:  cd /tmp && echo '=== NEW draw_line dy-major styled loops (rorw AFTER eps test) ==='; awk '/<_draw_line>:/{f=1} f&&/rts/{exit} f' opt2.dis | grep -B8 'rorw' | grep -A10 'bmis\|bges' | head -40
+
+Ran terminal command:  cd /tmp && echo '=== NEW: dy-major dashed REPLACE loop (full) ==='; awk '/<_draw_line>:/{f=1} f&&/rts/{exit} f' opt2.dis | sed -n '/^     4[a-f][0-9a-f]:/,/^     5[3-9][0-9a-f]:/p' | head -40
+
+Replacing 32 lines with 30 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && m68k-atari-mint-gcc -m68000 -mshort -Os -fomit-frame-pointer -fno-common -Iinclude -DWITH_AES=1 -DWITH_CLI=0 -DTARGET_192 -c vdi/vdi_line.c -o /tmp/vdi_line_opt3.o && m68k-atari-mint-objdump -d /tmp/vdi_line_opt3.o > /tmp/opt3.dis && awk '/<_draw_line>:/{f=1} f&&/rts/{exit} f' /tmp/opt3.dis | grep -cE 'subqw #1,%(fp|sp)|movew %fp' && echo '^ frame-pointer counter hacks in draw_line (want 0)'; awk '/<_draw_line>:/{f=1} f&&/rts/{exit} f' /tmp/opt3.dis | grep -c 'dbf' && echo '^ dbf loops in draw_line'
+
+Replacing 9 lines with 6 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && m68k-atari-mint-gcc -m68000 -mshort -Os -fomit-frame-pointer -fno-common -Iinclude -DWITH_AES=1 -DWITH_CLI=0 -DTARGET_192 -c vdi/vdi_line.c -o /tmp/vdi_line_opt4.o && m68k-atari-mint-objdump -d /tmp/vdi_line_opt4.o > /tmp/opt4.dis && echo "abline+inlined draw_line: fp-counter hacks / dbf loops:"; awk '/<_abline>:/{f=1} f&&/rts/{exit} f' /tmp/opt4.dis | grep -cE 'subqw #1,%(fp|sp)'; awk '/<_abline>:/{f=1} f&&/rts/{exit} f' /tmp/opt4.dis | grep -c 'dbf'; echo "baseline abline for comparison:"; awk '/<_abline>:/{f=1} f&&/rts/{exit} f' /tmp/base.dis | grep -cE 'subqw #1,%(fp|sp)'; awk '/<_abline>:/{f=1} f&&/rts/{exit} f' /tmp/base.dis | grep -c 'dbf'
+
+Close to baseline profile now (baseline itself has some fp counters). The emulator timing is the ground truth — rebuild and re-benchmark: 
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos192us.img /tmp/etos192-opt.img && make clean >/dev/null 2>&1 && make 256 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos256us.img /tmp/etos256-opt.img && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img final256-rgb rgb && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img final192-rgb rgb
+
+Replacing 4 lines with 8 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos192us.img /tmp/etos192-opt.img && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img final192b-rgb rgb
+
+Replacing 4 lines with 4 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos192us.img /tmp/etos192-opt.img && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img final192c-rgb rgb
+
+Replacing 8 lines with 4 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 192 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos192us.img /tmp/etos192-opt.img && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img final192d-rgb rgb
+
+Best of both (solid −36%, dashed even slightly better than baseline). Documenting why `noinline` is needed, then final verification across all configs: 
+
+Replacing 6 lines with 10 lines in [](file:///home/aklobuk/emutos/vdi/vdi_line.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 256 -j$(nproc) 2>&1 | grep -i free | tail -1 && cp etos256us.img /tmp/etos256-opt.img && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img FINAL256-rgb rgb && /tmp/atari-bench/run2.sh /tmp/etos256-opt.img FINAL256-mono mono && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img FINAL192-mono mono
+
+Replacing 12 lines with 23 lines in [](file:///tmp/atari-bench/bench.c)
+
+
+```
+
+```
+
+
+Ran terminal command:  cd /tmp/atari-bench && sed -i 's/typedef short WORD;/typedef short WORD;\ntypedef unsigned char UBYTE;/' bench.c && m68k-atari-mint-gcc -O2 -m68000 -Wall -o BENCH.PRG bench.c && ./run2.sh /tmp/etos256-baseline.img V2-base-mono mono && ./run2.sh /tmp/etos256-opt.img V2-opt-mono mono && ./run2.sh /tmp/etos192-opt.img V2-opt192-mono mono
+
+Ran terminal command:  /tmp/atari-bench/run2.sh /tmp/etos192-baseline.img V2-base192-mono mono && /tmp/atari-bench/run2.sh /tmp/etos192-baseline.img V2-base192-rgb rgb && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img V2-opt192-rgb rgb
+
+Ran terminal command:  /tmp/atari-bench/run2.sh /tmp/etos192-baseline.img V2-base192-mono-b mono && /tmp/atari-bench/run2.sh /tmp/etos192-opt.img V2-opt192-mono-b mono && grep CKSUM /tmp/atari-bench/result-V2-*mono*.txt
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && make 512 -j$(nproc) 2>&1 | grep -iE 'warning|error|free|done' | tail -2 && git diff --stat
+
+Checked [](file:///home/aklobuk/emutos/bdos/fsfat.c), [](file:///home/aklobuk/emutos/util/intmath.c), [](file:///home/aklobuk/emutos/vdi/vdi_line.c), 63 problems found
+
+Ran terminal command:  cd /home/aklobuk/emutos && make clean >/dev/null 2>&1 && git diff --stat && git status --short
+
+Updated memory file [](file:///home/aklobuk/.vscode-server/data/User/workspaceStorage/8607888d637f0d8f4d98a7b666a730b2/GitHub.copilot-chat/memory-tool/memories/repo/emutos-size-analysis.md)
+
+Completed: *Build ROMs, check sizes fit* (5/8)
+
+Done. Three optimizations implemented, all verified pixel/value-exact and benchmarked in cycle-accurate Hatari (`--machine st`, 8 MHz 68000).
+
+## Changes
+
+1. **fsfat.c** — new `countfree12()`: `Dfree` on FAT12 volumes now scans FAT records directly (caching the current record, handling record-spanning entries) instead of calling `getrealcl()`→`getrec()`→`getbcb()` per cluster.
+2. **intmath.c** — `Isqrt()` rewritten as binary shift-and-subtract: zero divisions instead of ~5 software 32-bit divisions (libgcc calls) per Newton iteration. Round-to-nearest semantics preserved.
+3. **vdi_line.c** — new `draw_solid_line()` fast path, dispatched from `abline()` when `LN_MASK == 0xffff` (the common case): drops the per-pixel line-style rotate-and-test from the Bresenham loops, and skips no-op planes/modes entirely.
+
+## Testing (Hatari, headless)
+
+**Correctness** — GEM test app draws lines in all 4 write modes × solid/dashed/dash-dot/user styles × 3 colors × 8 slopes, plus wide lines (`Isqrt` + polygon fill), then checksums the screen. Checksums are **identical baseline vs. optimized** in ST-low (4-plane) and ST-high (1-plane), on 192k and 256k ROMs. `Dfree` returns identical values (515/713 free clusters on the test floppy). `Isqrt` also exhaustively host-tested against `sqrtl()` (boundaries, 50M random, all perfect squares ±1).
+
+**Performance** (200 Hz ticks, lower = better, 256k ROM):
+
+| Benchmark | Baseline | Optimized | Gain |
+|---|---|---|---|
+| 450 solid REPLACE lines (4-plane) | 1325 | 844 | **−36%** |
+| 450 solid XOR lines (4-plane) | 1209 | 843 | **−30%** |
+| 450 solid lines (mono) | 371 | 251 | **−32%** |
+| 450 dashed lines (control) | 1333 | 1319 | −1% (no regression) |
+| 120 wide lines (Isqrt) | 2591 | 2485 | −4% |
+| 40× Dfree on FAT12 floppy | 4827 | 1602 | **3.0× faster** |
+
+**One subtle issue found and fixed during benchmarking:** placing the solid-line dispatch inside `draw_line()` made GCC 4.6.4 `-Os` spill the Bresenham loop counters to the stack in some configs (dashed lines +12%). The fix: dispatch in `abline()` and mark `draw_line` `noinline` (documented in a comment); verified via disassembly (`dbf` counters restored) and re-benchmark — dashed lines now match baseline exactly.
+
+ROM cost: 576 bytes (256k: 3,912 free; 192k: 1,976 free); 512k `-O2` target also builds warning-free.
+
+Not implemented (bigger projects, noted in the analysis): blitter-accelerated VDI text, per-span setup hoisting in `clc_flit`, and a configurable BDOS buffer count.
+
+Made changes.

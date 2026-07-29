@@ -1772,6 +1772,155 @@ static void draw_line16(const Line *line, WORD wrt_mode, UWORD color)
 
 
 /*
+ * draw_solid_line - draw a line with a solid line style (LN_MASK = 0xffff)
+ *
+ * This is a fast path for the most common case.  Since a solid line
+ * style never rejects a pixel, the per-pixel line-style rotate-and-test
+ * can be omitted from the Bresenham inner loops.  Per plane, the pixel
+ * operation then reduces to one of:
+ *  . set bit    (replace/transparent mode, colour bit = 1)
+ *  . clear bit  (replace/transparent mode, colour bit = 0)
+ *  . flip bit   (xor mode)
+ *  . nothing    (erase mode: it only draws where the style bit is 0)
+ *
+ * The behaviour is identical to draw_line(): in particular, since
+ * rotating a solid mask does not change it, LN_MASK needs no update.
+ */
+static void draw_solid_line(const Line *line, WORD wrt_mode, UWORD color)
+{
+    UWORD *adr;
+    WORD dx;                    /* width of rectangle around line */
+    WORD dy;                    /* height of rectangle around line */
+    WORD yinc;                  /* in/decrease for each y step */
+    const WORD xinc = v_planes; /* positive increase for each x step, planes WORDS */
+    UWORD msk;
+    int plane;
+
+    if (wrt_mode == WM_ERASE)   /* a solid line in erase mode draws nothing */
+        return;
+
+    dx = line->x2 - line->x1;
+    dy = line->y2 - line->y1;
+
+    /* calculate increase values for x and y to add to actual address */
+    if (dy < 0) {
+        dy = -dy;                       /* make dy absolute */
+        yinc = (LONG) -1 * v_lin_wr / 2; /* sub one line of words */
+    } else {
+        yinc = (LONG) v_lin_wr / 2;     /* add one line of words */
+    }
+
+    adr = get_start_addr(line->x1, line->y1);   /* init address counter */
+    msk = 0x8000 >> (line->x1&0xf);             /* initial bit position in WORD */
+
+    for (plane = v_planes-1; plane >= 0; plane--, adr++, color >>= 1) {
+        UWORD *addr;
+        WORD  eps;              /* epsilon */
+        WORD  e1;               /* epsilon 1 */
+        WORD  e2;               /* epsilon 2 */
+        WORD  loopcnt;
+        UWORD bit;
+        WORD  op;               /* -1: clear bit, 0: flip bit, +1: set bit */
+
+        /* load values fresh for this bitplane */
+        addr = adr;             /* initial start address for changes */
+        bit = msk;              /* initial bit position in WORD */
+
+        if (wrt_mode == WM_XOR)
+            op = 0;
+        else
+            op = (color & 0x0001) ? 1 : -1;
+
+        if (dx >= dy) {
+            e1 = 2*dy;
+            eps = -dx;
+            e2 = 2*dx;
+
+            if (op > 0) {
+                for (loopcnt=dx;loopcnt >= 0;loopcnt--) {
+                    *addr |= bit;
+                    rorw1(bit);
+                    if (bit&0x8000)
+                        addr += xinc;
+                    eps += e1;
+                    if (eps >= 0 ) {
+                        eps -= e2;
+                        addr += yinc;       /* increment y */
+                    }
+                }
+            } else if (op < 0) {
+                for (loopcnt=dx;loopcnt >= 0;loopcnt--) {
+                    *addr &= ~bit;
+                    rorw1(bit);
+                    if (bit&0x8000)
+                        addr += xinc;
+                    eps += e1;
+                    if (eps >= 0 ) {
+                        eps -= e2;
+                        addr += yinc;       /* increment y */
+                    }
+                }
+            } else {
+                for (loopcnt=dx;loopcnt >= 0;loopcnt--) {
+                    *addr ^= bit;
+                    rorw1(bit);
+                    if (bit&0x8000)
+                        addr += xinc;
+                    eps += e1;
+                    if (eps >= 0 ) {
+                        eps -= e2;
+                        addr += yinc;       /* increment y */
+                    }
+                }
+            }
+        } else {
+            e1 = 2*dx;
+            eps = -dy;
+            e2 = 2*dy;
+
+            if (op > 0) {
+                for (loopcnt=dy;loopcnt >= 0;loopcnt--) {
+                    *addr |= bit;
+                    addr += yinc;
+                    eps += e1;
+                    if (eps >= 0 ) {
+                        eps -= e2;
+                        rorw1(bit);
+                        if (bit&0x8000)
+                            addr += xinc;
+                    }
+                }
+            } else if (op < 0) {
+                for (loopcnt=dy;loopcnt >= 0;loopcnt--) {
+                    *addr &= ~bit;
+                    addr += yinc;
+                    eps += e1;
+                    if (eps >= 0 ) {
+                        eps -= e2;
+                        rorw1(bit);
+                        if (bit&0x8000)
+                            addr += xinc;
+                    }
+                }
+            } else {
+                for (loopcnt=dy;loopcnt >= 0;loopcnt--) {
+                    *addr ^= bit;
+                    addr += yinc;
+                    eps += e1;
+                    if (eps >= 0 ) {
+                        eps -= e2;
+                        rorw1(bit);
+                        if (bit&0x8000)
+                            addr += xinc;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+/*
  * draw_line - draw a line (general purpose)
  *
  * This routine draws a line defined by the Line structure, using
@@ -1797,8 +1946,12 @@ static void draw_line16(const Line *line, WORD wrt_mode, UWORD color)
  *    abline() function (q.v.) adjusts the line end coordinates
  *    accordingly.
  *
+ * Note: 'noinline' matters for performance: without it, GCC inlines
+ * this function into abline() together with draw_solid_line(), and the
+ * combined register pressure makes it spill the loop counters of the
+ * Bresenham inner loops to the stack (measured on gcc 4.6.4 -Os).
  */
-static void draw_line(const Line *line, WORD wrt_mode, UWORD color)
+static __attribute__((noinline)) void draw_line(const Line *line, WORD wrt_mode, UWORD color)
 {
     UWORD *adr;
     WORD dx;                    /* width of rectangle around line */
@@ -2358,7 +2511,10 @@ void abline(const Line *line, const WORD wrt_mode, UWORD color)
         draw_line16(&ordered, wrt_mode, color);
     else
 #endif
-    draw_line(&ordered, wrt_mode, color);
+    if (LN_MASK == 0xffff)      /* solid lines have a faster path */
+        draw_solid_line(&ordered, wrt_mode, color);
+    else
+        draw_line(&ordered, wrt_mode, color);
 }
 
 /*

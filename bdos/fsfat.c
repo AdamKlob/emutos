@@ -325,18 +325,71 @@ static CLNO countfree16(DMD *dm)
 }
 
 
+/*
+ * countfree12 - fast scan of FAT12 filesystem to count free clusters
+ *
+ * this is more complex than countfree16(), because a FAT12 entry can
+ * span logical records.  we avoid the per-cluster getrec() overhead of
+ * getrealcl() by remembering the current record buffer, refreshing it
+ * only when the scan crosses a record boundary.
+ */
+static CLNO countfree12(DMD *dm)
+{
+    CLNO free, clnum, last;
+    LONG offset, recnum, currec;
+    UWORD f;
+    UBYTE *buf;
+
+    last = dm->m_numcl + 2;     /* 1 + the last valid cluster number */
+    free = 0;
+    currec = -1;                /* no record buffered yet */
+    buf = NULL;
+
+    for (clnum = 2; clnum < last; clnum++)
+    {
+        offset = (LONG)clnum + (clnum >> 1);
+        recnum = offset >> dm->m_rblog;
+        offset &= dm->m_rbm;
+
+        if (recnum != currec)
+        {
+            buf = getrec(recnum, dm->m_fatofd, 0);
+            currec = recnum;
+        }
+
+        f = (UWORD)buf[offset] << 8;
+        if (dm->m_recsiz-offset == 1)   /* entry spans FAT records ... */
+        {
+            currec++;
+            buf = getrec(currec, dm->m_fatofd, 0);
+            f |= buf[0];
+        }
+        else
+            f |= buf[offset+1];
+
+        swpw(f);
+
+        if (IS_ODD(clnum))
+            f >>= 4;
+        else
+            f &= 0x0fff;
+
+        if (f == 0)
+            free++;
+    }
+
+    return free;
+}
+
+
 /*      Function 0x36   d_free
                 get disk free space data into buffer *
         Error returns
                 ERR
-
-        The code is optimised for 16-bit FATs.  The 12-bit case is more
-        complex, since the entry for a cluster can span logical records,
-        and therefore we do it the old, slow way.
 */
 long xgetfree(long *buf, int drv)
 {
-    CLNO i, free;
+    CLNO free;
     WORD n;
     DMD *dm;
 
@@ -347,16 +400,9 @@ long xgetfree(long *buf, int drv)
 
     dm = drvtbl[n];
     if (dm->m_16)
-    {
         free = countfree16(dm);
-    }
     else
-    {
-        free = 0;
-        for (i = 0; i < dm->m_numcl; i++)
-            if (!getrealcl(i+2,dm))     /* cluster numbers start at 2 */
-                free++;
-    }
+        free = countfree12(dm);
 
     *buf++ = (long)(free);
     *buf++ = (long)(dm->m_numcl);

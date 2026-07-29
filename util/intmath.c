@@ -14,31 +14,35 @@
 /*
  * Integer squareroot
  *  y=Isqrt(a) is equivalent to: y = (ULONG) (sqrtl( (double) a ) + 0.5);
+ *
+ * This uses the classic binary restoring (shift-and-subtract) method.
+ * Unlike the previous Newton-Raphson implementation, it requires no
+ * division: on a 68000, each 32-bit division is a slow library call,
+ * and Newton-Raphson needed several of them per square root.
  */
 ULONG Isqrt(ULONG a)
 {
-    ULONG x, y;
+    ULONG root, bit, temp;
 
-    if (!a)
-        return 0;   /* sqrt(0) = 0 */
-
-    x = --a;        /* This algorithm converges to (a + a_LSB)^1/2. Thus decrement a. */
-    y = 8;
-
-    while(x > y)    /* Iterate for first estimate */
+    root = 0;
+    for (bit = 1UL << 30; bit; bit >>= 2)
     {
-        x /= 2;
-        y *= 2;
+        temp = root + bit;
+        root >>= 1;
+        if (a >= temp)
+        {
+            a -= temp;
+            root += bit;
+        }
     }
 
-    y = (2 + x + y/2) / 4;  /* y = First estimate */
+    /*
+     * 'root' is now the integer square root, rounded down, and 'a' is
+     * the remainder.  Since (root+0.5)^2 == root^2 + root + 0.25, we
+     * must round up iff the remainder is greater than 'root'.
+     */
+    if (a > root)
+        root++;
 
-    /* Positive bias rounded Newton-Raphson square root iterator */
-    while(x != y)
-    {
-        x = y;
-        y = (1 + a/y + y) / 2;
-    }
-
-    return y;
+    return root;
 }
